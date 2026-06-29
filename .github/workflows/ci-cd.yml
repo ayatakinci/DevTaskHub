@@ -1,0 +1,299 @@
+name: CI / CD
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION: eu-west-1
+  ECR_REPOSITORY_API: devtaskhub-api
+  ECR_REPOSITORY_WEB: devtaskhub-web
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 1. Quality Gate — runs on every push and PR
+# ─────────────────────────────────────────────────────────────────────────────
+jobs:
+  quality:
+    name: Lint · Typecheck · Unit Tests
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: devtaskhub
+          POSTGRES_PASSWORD: devtaskhub_secret
+          POSTGRES_DB: devtaskhub_db
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DB_HOST: localhost
+      DB_PORT: 5432
+      DB_USERNAME: devtaskhub
+      DB_PASSWORD: devtaskhub_secret
+      DB_NAME: devtaskhub_db
+      JWT_ACCESS_SECRET: ci_test_access_secret
+      JWT_REFRESH_SECRET: ci_test_refresh_secret
+      NODE_ENV: test
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      # ── API ──────────────────────────────────────────────────────────────
+      - name: Install API deps
+        run: npm ci --workspace=apps/api
+
+      - name: Lint API
+        run: npm run lint --workspace=apps/api
+
+      - name: Typecheck API
+        run: npx tsc --noEmit --project apps/api/tsconfig.json
+
+      - name: Unit tests (API)
+        run: npm run test --workspace=apps/api -- --passWithNoTests --forceExit
+
+      - name: Upload API coverage
+        uses: codecov/codecov-action@v4
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          flags: api
+
+      # ── Web ──────────────────────────────────────────────────────────────
+      - name: Install Web deps
+        run: npm ci --workspace=apps/web
+
+      - name: Lint Web
+        run: npm run lint --workspace=apps/web
+
+      - name: Typecheck Web
+        run: npx tsc --noEmit --project apps/web/tsconfig.json
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # 2. E2E Tests — runs against a real stack, required before staging deploy
+  # ─────────────────────────────────────────────────────────────────────────────
+  e2e:
+    name: E2E Tests (Playwright)
+    runs-on: ubuntu-latest
+    needs: quality
+    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop'
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: devtaskhub
+          POSTGRES_PASSWORD: devtaskhub_secret
+          POSTGRES_DB: devtaskhub_db
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DB_HOST: localhost
+      DB_PORT: 5432
+      DB_USERNAME: devtaskhub
+      DB_PASSWORD: devtaskhub_secret
+      DB_NAME: devtaskhub_db
+      JWT_ACCESS_SECRET: ci_e2e_access_secret
+      JWT_REFRESH_SECRET: ci_e2e_refresh_secret
+      NODE_ENV: test
+      NEXT_PUBLIC_API_URL: http://localhost:3001
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install all deps
+        run: npm ci
+
+      - name: Install Playwright browsers
+        run: npx playwright install --with-deps chromium
+
+      - name: Start API in background
+        run: |
+          npm run build --workspace=apps/api
+          npm run start --workspace=apps/api &
+          echo "Waiting for API..."
+          timeout 30 bash -c 'until curl -sf http://localhost:3001/api/v1/health; do sleep 1; done'
+
+      - name: Start Web in background
+        run: |
+          npm run build --workspace=apps/web
+          npm run start --workspace=apps/web &
+          echo "Waiting for Web..."
+          timeout 30 bash -c 'until curl -sf http://localhost:3000; do sleep 1; done'
+
+      - name: Run Playwright E2E
+        run: npx playwright test
+        env:
+          PLAYWRIGHT_BASE_URL: http://localhost:3000
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: playwright-report/
+          retention-days: 7
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # 3. Build & Push Docker images to ECR (main branch only)
+  # ─────────────────────────────────────────────────────────────────────────────
+  build:
+    name: Build & Push
+    runs-on: ubuntu-latest
+    needs: [quality, e2e]
+    if: github.ref == 'refs/heads/main'
+
+    permissions:
+      id-token: write
+      contents: read
+
+    outputs:
+      image-tag: ${{ github.sha }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build & push API image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./apps/api
+          push: true
+          tags: |
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY_API }}:${{ github.sha }}
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY_API }}:latest
+
+      - name: Build & push Web image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./apps/web
+          push: true
+          tags: |
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY_WEB }}:${{ github.sha }}
+            ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY_WEB }}:latest
+
+  # ─────────────────────────────────────────────────────────────────────────────
+  # 4. Deploy to Staging first, then Production with manual approval
+  # ─────────────────────────────────────────────────────────────────────────────
+  deploy-staging:
+    name: Deploy → Staging
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    environment: staging
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN_STAGING }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy API to Staging ECS
+        run: |
+          aws ecs update-service \
+            --cluster devtaskhub-staging-cluster \
+            --service devtaskhub-api-staging \
+            --force-new-deployment \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Deploy Web to Staging ECS
+        run: |
+          aws ecs update-service \
+            --cluster devtaskhub-staging-cluster \
+            --service devtaskhub-web-staging \
+            --force-new-deployment \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Wait for staging to stabilize
+        run: |
+          aws ecs wait services-stable \
+            --cluster devtaskhub-staging-cluster \
+            --services devtaskhub-api-staging devtaskhub-web-staging \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Smoke test staging health endpoint
+        run: |
+          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" \
+            ${{ secrets.STAGING_API_URL }}/api/v1/health/ready)
+          if [ "$STATUS" != "200" ]; then
+            echo "Staging health check failed with status $STATUS"; exit 1
+          fi
+
+  deploy-production:
+    name: Deploy → Production
+    runs-on: ubuntu-latest
+    needs: deploy-staging
+    if: github.ref == 'refs/heads/main'
+    environment: production  # GitHub environment with required reviewers
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Deploy API to Production ECS
+        run: |
+          aws ecs update-service \
+            --cluster devtaskhub-cluster \
+            --service devtaskhub-api \
+            --force-new-deployment \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Deploy Web to Production ECS
+        run: |
+          aws ecs update-service \
+            --cluster devtaskhub-cluster \
+            --service devtaskhub-web \
+            --force-new-deployment \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Wait for stable deployment
+        run: |
+          aws ecs wait services-stable \
+            --cluster devtaskhub-cluster \
+            --services devtaskhub-api devtaskhub-web \
+            --region ${{ env.AWS_REGION }}
