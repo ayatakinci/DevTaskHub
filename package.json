@@ -9,6 +9,7 @@
     "build:api": "npm run build --workspace=apps/api",
     "build:web": "npm run build --workspace=apps/web",
     "test:api": "npm run test --workspace=apps/api",
+    "test:integration": "npm run test:integration --workspace=apps/api",
     "test:e2e": "npm run test:e2e --workspace=apps/api",
     "lint": "npm run lint --workspaces",
     "docker:up": "docker-compose up -d",

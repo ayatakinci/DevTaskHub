@@ -126,15 +126,6 @@ export default function BoardPage() {
           <div className="min-h-full p-4 lg:p-6">
             {isLoading ? (
               <BoardSkeleton />
-            ) : allTasks.length === 0 && !search ? (
-              /* Board empty state */
-              <div className="flex flex-col items-center justify-center h-64 text-center">
-                <div className="text-5xl mb-4">📋</div>
-                <h3 className="text-base font-semibold text-gray-600 mb-1">No tasks yet</h3>
-                <p className="text-sm text-gray-400 mb-4">
-                  Add your first task using the &quot;+&quot; button in any column
-                </p>
-              </div>
             ) : tasks.length === 0 && search ? (
               /* Search empty state */
               <div className="flex flex-col items-center justify-center h-64 text-center">

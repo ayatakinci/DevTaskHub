@@ -9,7 +9,11 @@ import { useNavStore } from '@/store/nav.store';
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   // Route params give us the slugs; the nav store (written by workspace layout) gives us IDs.
   const params = useParams<{ orgSlug?: string; workspaceSlug?: string }>();
-  const orgSlug = params?.orgSlug ?? '';
+  const navOrgSlug = useNavStore((s) => s.orgSlug);
+  // On routes without [orgSlug] in the URL (e.g. /notifications), fall back to the
+  // last slug written by the workspace layout so sidebar links like /settings don't
+  // produce a protocol-relative URL (//settings → http://settings/).
+  const orgSlug = params?.orgSlug || navOrgSlug || '';
   const workspaceSlug = params?.workspaceSlug ?? '';
   const workspaceId = useNavStore((s) => s.workspaceId);
   const [sidebarOpen, setSidebarOpen] = useState(false);

@@ -34,7 +34,10 @@ export default function PartnerTasksPage() {
     const token = localStorage.getItem('partner_access_token');
     const scope = JSON.parse(localStorage.getItem('partner_scope') ?? '{}');
 
-    if (!token || !scope.projectId) return;
+    if (!token || !scope.projectId) {
+      setLoading(false);
+      return;
+    }
 
     fetch(
       `${process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:3001'}/api/v1/projects/${scope.projectId}/tasks?assigneeId=me`,
